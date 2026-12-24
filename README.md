@@ -1,7 +1,32 @@
-# HoldBoost module for plun
+# HoldBoost для plun
 
-This repository publishes an installable source archive, `module.zip`, and `manifest.json` containing the module name, package version, manifest schema, and SHA-256 digest of the archive.
+Независимый репозиторий модуля для plun. Исходные файлы доступны прямо в папке [`holdboost_module/`](holdboost_module/).
 
-Download the archive and import it through the plun module management menu. The archive is derived from the tracked HoldBoost source in plun v1.22.21 (commit 3667bc3b416b8f3e5ea7feec9c120e99a81d5335). It does not contain any bot configuration, API keys, runtime state, order history, or logs.
+## Установка
 
-The initial package manifest version is 1.0.0. Future independent updates must publish the archive and matching manifest together.
+1. Нажмите **Code → Download ZIP** на странице репозитория GitHub.
+2. Отправьте целиком скачанный `plun-holdboost-main.zip` боту через управление модулями. Распаковывать архив или извлекать вложенный `module.zip` не требуется. Импортер plun найдёт `holdboost_module/__init__.py` внутри архива.
+3. Перезапустите бота.
+
+Если модуль уже установлен, обновляйте его через независимый автообновлятор plun, а не переустанавливайте вручную: автообновление сохраняет рабочие настройки и данные.
+
+## Структура репозитория
+
+- `holdboost_module/` — исходники модуля (11 файлов).
+- `module.zip` — прежний установочный архив для совместимости и автообновления. Внутри одна папка `holdboost_module/`.
+- `manifest.json` — версия, имя модуля, схема и SHA-256 архива.
+
+Исходники соответствуют пакету 1.0.0; код и бинарный ZIP не изменены. Исходный пакет происходит из plun commit `3667bc3b416b8f3e5ea7feec9c120e99a81d5335`.
+
+При изменении кода публикуйте исходники, заново собранный `module.zip` и `manifest.json` с увеличенной версией и соответствующим SHA-256 в одном коммите. Не включайте рабочие настройки, секреты, историю заказов или выдачи кодов, логи и кеши.
+
+Пример сборки из клона Git:
+
+```bash
+# Сначала добавьте новые и изменённые исходники в индекс Git.
+git add <папка_модуля>
+python build_module.py 1.0.1
+# Закоммитьте исходники, manifest.json и module.zip одновременно.
+```
+
+Сборщик включает только отслеживаемые Git файлы папки модуля и отклоняет известные пути секретов и рабочих данных. Секреты не помещайте в исходники.
