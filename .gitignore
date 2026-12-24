@@ -1,0 +1,19 @@
+# Never publish local module settings or runtime data.
+module_settings/
+module_data/
+bot_settings/
+bot_data/
+logs/
+__pycache__/
+.pytest_cache/
+.venv/
+venv/
+.env
+.env.*
+*.py[cod]
+*.pem
+*.key
+*.token
+*.log
+*.sqlite*
+*.db
