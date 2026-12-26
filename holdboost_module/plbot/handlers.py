@@ -121,20 +121,32 @@ def extract_amount_from_item_name(item_name: str, keyword: str) -> int | None:
     return amount
 
 
+def matching_bindings(item_id: str, item_name: str, settings: dict) -> list:
+    mappings = settings.get("boost_mappings", [])
+    # ID может измениться после продажи, поэтому при отсутствии ID ищем по названию.
+    # Отключённые привязки участвуют в поиске, чтобы не обойти запрет через fallback.
+    matches = [row for row in mappings if item_id and str(row.get("item_id")) == item_id]
+    if matches:
+        return matches
+    name = " ".join(item_name.split()).casefold()
+    return [row for row in mappings
+            if name and " ".join(str(row.get("item_name") or "").split()).casefold() == name]
+
+
+def binding_disabled(item_id: str, item_name: str, settings: dict) -> bool:
+    return any(row.get("enabled", True) is not True
+               for row in matching_bindings(item_id, item_name, settings))
+
+
 def get_boost_plan(item_id: str, item_name: str, settings: dict) -> tuple[int, int] | None:
     mappings = settings.get("boost_mappings", [])
     if not mappings:
         amount = extract_amount_from_item_name(item_name, settings["playerok"]["item_keyword"])
         return (amount, 1) if amount else None
 
-    # После покупки ID может измениться. По названию должны совпадать и количество, и срок.
-    matches = [row for row in mappings if item_id and str(row.get("item_id")) == item_id]
-    if not matches:
-        name = " ".join(item_name.split()).casefold()
-        matches = [
-            row for row in mappings
-            if name and " ".join(str(row.get("item_name") or "").split()).casefold() == name
-        ]
+    matches = matching_bindings(item_id, item_name, settings)
+    if any(row.get("enabled", True) is not True for row in matches):
+        return None
     plans = {(int(row["amount"]), boost_months(row)) for row in matches}
     if len(plans) == 1:
         return plans.pop()
@@ -527,6 +539,23 @@ def process_confirmed_deal(plbot: "PlayerokBot", deal_id: str) -> None:
             active_threads.discard(deal_id)
 
 
+def skip_disabled_deal(deal_id: str, item_id: str, item_name: str, settings: dict) -> bool:
+    if not settings or not binding_disabled(item_id, item_name, settings):
+        return False
+    # Помним пропуск после перезапуска: включение привязки не запускает старую оплату.
+    with deal_lock:
+        if deal_id in deals:
+            return True
+        set_deal_state(deal_id, status="SKIPPED_DISABLED", item_id=item_id, item_name=item_name)
+    notify_telegram(
+        "⏸ HoldBoost: оплаченная сделка пропущена — привязка выключена.\n"
+        f"Товар: {item_name or item_id}\n"
+        f"Сделка: {deal_id}\n"
+        "Проверьте сделку вручную. Бусты не заказаны, автовозврат не выполнен."
+    )
+    return True
+
+
 async def on_new_deal(plbot: "PlayerokBot", event: NewDealEvent):
     deal_id = event.deal.id
     if refunded(deal_id, event.deal):
@@ -547,6 +576,8 @@ async def on_new_deal(plbot: "PlayerokBot", event: NewDealEvent):
     settings = sett.get("config")
     if settings is None:
         notify_telegram(f"⚠️ HoldBoost не смог прочитать настройки для сделки {deal_id}. Проверьте конфиг.")
+        return
+    if skip_disabled_deal(deal_id, item_id, item_name, settings):
         return
     plan = get_boost_plan(item_id, item_name, settings)
     if plan is None:
@@ -579,6 +610,11 @@ async def on_new_deal(plbot: "PlayerokBot", event: NewDealEvent):
     if refunded(deal_id, full_deal):
         return
     invite = extract_invite_from_deal(full_deal)
+
+    # Во время чтения оплаченной сделки пользователь мог выключить привязку.
+    latest_settings = sett.get("config")
+    if latest_settings is None or skip_disabled_deal(deal_id, item_id, item_name, latest_settings):
+        return
 
     with deal_lock:
         if deal_id in deals:
