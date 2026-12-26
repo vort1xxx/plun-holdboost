@@ -46,6 +46,68 @@ class RefundTests(unittest.IsolatedAsyncioTestCase):
         self.h.deals["a"] = dict(chat_id=1, status="WAIT_INVITE", amount=2, invite="discord.gg/example")
         self.h.create_holdboost_order = Mock(return_value={"success": True, "data": {"id": "order"}})
 
+    async def test_disabled_paid_event_is_persisted_and_never_replayed_after_enable(self):
+        self.h.deals.clear()
+        settings = self.h.sett.get("config")
+        settings["boost_mappings"][0].update(enabled=False, item_name="BOOST")
+        await self.h.on_new_deal(self.bot, self.event)
+        self.assertEqual(self.h.deals["a"]["status"], "SKIPPED_DISABLED")
+        self.h.notify_telegram.assert_called_once()
+        self.assertIn("привязка выключена", self.h.notify_telegram.call_args.args[0])
+        self.bot.account.get_deal.assert_not_called()
+        self.bot.account.update_deal.assert_not_called()
+        self.bot.send_message.assert_not_called()
+        self.h.create_holdboost_order.assert_not_called()
+        # Emulate restart from persisted states and duplicate paid event.
+        self.h.deals = self.h.data.get("deals")
+        settings["boost_mappings"][0]["enabled"] = True
+        await self.h.on_new_deal(self.bot, self.event)
+        await self.h.on_new_message(self.bot, self.event)
+        self.h.notify_telegram.assert_called_once()
+        self.bot.account.update_deal.assert_not_called()
+        self.h.create_holdboost_order.assert_not_called()
+
+    async def test_disabled_during_deal_read_is_not_accepted(self):
+        self.h.deals.clear()
+        settings = self.h.sett.get("config")
+        def fetch(*args):
+            settings["boost_mappings"][0]["enabled"] = False
+            return NS(status=self.h.ItemDealStatuses.PAID)
+        with patch.object(self.h, "fetch_full_deal", side_effect=fetch), patch.object(self.h, "Thread") as thread:
+            await self.h.on_new_deal(self.bot, self.event)
+            thread.assert_not_called()
+        self.assertEqual(self.h.deals["a"]["status"], "SKIPPED_DISABLED")
+        self.bot.send_message.assert_not_called()
+
+    def test_strict_enabled_and_name_fallback_cannot_bypass_disabled(self):
+        settings = self.h.sett.get("config")
+        row = settings["boost_mappings"][0]
+        row["item_name"] = "2 BOOST"
+        self.assertEqual(self.h.get_boost_plan("item", "2 BOOST", settings), (2, 1))
+        for value in (False, "false", 0, 1, None):
+            with self.subTest(value=value):
+                row["enabled"] = value
+                self.assertIsNone(self.h.get_boost_plan("item", "2 BOOST", settings))
+                self.assertIsNone(self.h.get_boost_plan("new-id", " 2 boost ", settings))
+        row["enabled"] = True
+        self.assertEqual(self.h.get_boost_plan("new-id", " 2 boost ", settings), (2, 1))
+        row["enabled"] = False
+        settings["boost_mappings"].append(dict(item_id="other", item_name="2 BOOST", amount=2))
+        self.assertIsNone(self.h.get_boost_plan("unknown", "2 BOOST", settings))
+        self.assertEqual(self.h.get_boost_plan("other", "2 BOOST", settings), (2, 1))
+
+    async def test_existing_waiting_deal_can_finish_after_disable(self):
+        self.h.sett.get("config")["boost_mappings"][0]["enabled"] = False
+        with patch.object(self.h, "Thread") as thread:
+            await self.h.on_new_message(self.bot, self.event)
+            thread.return_value.start.assert_called_once()
+        self.assertEqual(self.h.deals["a"]["status"], "PROCESSING")
+        self.h.get_holdboost_order = Mock(return_value={
+            "success": True, "data": {"status": "COMPLETED", "boosts_done": 2}})
+        self.h.process_confirmed_deal(self.bot, "a")
+        self.assertEqual(self.h.deals["a"]["status"], "DONE")
+        self.h.create_holdboost_order.assert_called_once()
+
     async def test_refund_is_terminal_even_after_duplicate_payment(self):
         await self.h.on_deal_rolled_back(self.bot, self.event)
         self.assertFalse(self.h.set_deal_state("a", status="PROCESSING"))
