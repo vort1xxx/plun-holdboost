@@ -8,6 +8,7 @@ from logging import getLogger
 from urllib.parse import urlparse
 
 from aiogram import F, Router, types
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.filters import Command
 from aiogram.fsm.context import FSMContext
 from aiogram.types import BufferedInputFile, InlineKeyboardButton, InlineKeyboardMarkup
@@ -80,7 +81,7 @@ def _settings_keyboard(config):
         )],
         [InlineKeyboardButton(text="🔑 API-ключ", callback_data="holdboost:api_key")],
         [InlineKeyboardButton(text="⬆️ Лоты для автоподнятия", callback_data="holdboost:guardpage:0")],
-        [InlineKeyboardButton(text="🗄 Архив (сохранение/выгрузка/журнал)", callback_data="holdboost:service")],
+        [InlineKeyboardButton(text="🗄 Архив", callback_data="holdboost:service")],
         [InlineKeyboardButton(text="⬅️ В HoldBoost", callback_data="holdboost:menu")],
     ])
 
@@ -117,16 +118,15 @@ def _ensure_numbers(mappings):
     return changed
 
 
-async def _show(message, note=""):
-    mappings = _config().get("boost_mappings", [])
-    text = ("🚀 <b>HoldBoost</b>\n\n"
-            f"Настроено товаров: <b>{len(mappings)}</b>.\n"
-            "Выдача начинается сразу после оплаты: ссылка берётся из полей оформления.")
-    if not mappings:
-        text += "\nПока привязок нет."
+def _menu_text(note=""):
+    text = "🚀 <b>HoldBoost</b>"
     if note:
         text += "\n\n" + escape(note)
-    await message.answer(text, reply_markup=_keyboard(), parse_mode="HTML")
+    return text
+
+
+async def _show(message, note=""):
+    await message.answer(_menu_text(note), reply_markup=_keyboard(), parse_mode="HTML")
 
 
 async def _show_settings(message, note=""):
@@ -205,7 +205,7 @@ def _bump_schedule(config):
 def _bump_plan(config):
     schedule = _bump_schedule(config)
     selected = sorted(str(row["item_id"]) for row in config.get("boost_mappings", [])
-                      if row.get("item_id") and _guard_status(row))
+                      if row.get("item_id") and _mapping_enabled(row) and _guard_status(row))
     token = sha256(json.dumps([schedule, selected], sort_keys=True).encode()).hexdigest()[:20]
     return schedule, selected, token
 
@@ -232,8 +232,8 @@ async def _show_bump_schedule(message):
     ]
     await message.answer(
         "🗓 <b>Расписание HoldBoost</b>\n\n" + _bump_plan_text(schedule, selected)
-        + "\n\nДля выбранных лотов отдельная группа не нужна. Расписание может платно поднимать лоты на Playerok. "
-          "Для изменения расписания сначала его выключите. При выключении действующие правила других групп возвращаются.",
+        + ("\nПри выключении возобновляются правила других групп." if schedule["enabled"] else "")
+        + "\nАвтоподнятие может выполняться платно.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=rows), parse_mode="HTML",
     )
 
@@ -259,8 +259,7 @@ async def bump_schedule_confirm(callback: types.CallbackQuery, state: FSMContext
     await state.update_data(holdboost_enable=(token, nonce))
     await callback.answer()
     await callback.message.answer(
-        "Проверьте параметры. После включения бот сможет платно поднимать выбранные лоты на Playerok. "
-        "Существующие группы не удаляются.\n\n" + _bump_plan_text(schedule, selected),
+        "Включить платное автоподнятие?\n\n" + _bump_plan_text(schedule, selected),
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="✅ Включить расписание", callback_data=f"holdboost:bumpon:{nonce}")],
             [InlineKeyboardButton(text="⬅️ Отмена", callback_data="holdboost:bumpschedule")],
@@ -351,6 +350,10 @@ def _guard_token(row):
     return sha256(str(row["item_id"]).encode()).hexdigest()[:32]
 
 
+def _mapping_enabled(row):
+    return row.get("enabled", True) is True
+
+
 def _guard_status(row):
     return row.get("guard_bump") is True
 
@@ -362,38 +365,34 @@ def _guard_lot_note(item_id):
     return escape(" ".join(status.split())[:180]) if isinstance(status, str) else ""
 
 
-async def _show_guard_lots(message, page=0):
-    lots = [row for row in _config().get("boost_mappings", []) if row.get("item_id")]
+async def _show_guard_lots(message, state, page=0):
+    config = _config()
+    mappings = config.get("boost_mappings", [])
+    if _ensure_numbers(mappings):
+        _save(config)
+    lots = [row for row in mappings if row.get("item_id") and _mapping_enabled(row)]
     pages = max(1, (len(lots) + GUARD_PAGE_SIZE - 1) // GUARD_PAGE_SIZE)
     page = min(max(page, 0), pages - 1)
     start = page * GUARD_PAGE_SIZE
-    text = [
-        "⬆️ <b>Лоты для автоподнятия</b>",
-        "Отметьте привязки, для которых нужна явная проверка HoldBoost перед автоподнятием. "
-        "Выбор сам по себе не запускает расписание и не меняет автовыдачу. "
-        "Для неотмеченных лотов сохраняется прежняя проверка в группе <code>boost</code>.",
-        f"Страница {page + 1}/{pages} · лотов: {len(lots)}",
-    ]
+    nonce = secrets.token_hex(4)
+    await state.update_data(view_nonce=nonce, guard_page=page, item_id=None, card_revision=None)
+    await state.set_state(HoldBoostSetup.guard_list)
+    text = "⬆️ <b>Лоты для автоподнятия</b>"
     buttons = []
-    for index, row in enumerate(lots[start:start + GUARD_PAGE_SIZE], start + 1):
+    for row in lots[start:start + GUARD_PAGE_SIZE]:
         checked = _guard_status(row)
-        name = escape(" ".join(str(row.get("item_name") or row["item_id"]).split())[:100])
-        quantity = escape(str(row.get("amount", "—"))[:15])
-        line = f"{'✅' if checked else '▫️'} {index}. <b>{name}</b> · {quantity} бустов на {boost_months(row)} мес."
-        if checked and (note := _guard_lot_note(row["item_id"])):
-            line += "\nПоследняя проверка: " + note
-        text.append(line)
-        label = "Снять проверку" if checked else "Включить проверку"
+        name = _binding_name(row)[:10]
         buttons.append([InlineKeyboardButton(
-            text=f"{index}. {label}", callback_data=f"holdboost:guardset:{_guard_token(row)}:{int(not checked)}",
+            text=f"{'✅' if checked else '▫️'} {row['num']}. {name}",
+            callback_data=f"holdboost:guardopen:{_guard_token(row)}:{nonce}",
         )])
     if not lots:
-        text.append("Чтобы выбрать лот, сначала создайте обычную привязку HoldBoost.")
+        text += "\nНет активных привязок."
     pagination = []
     if page > 0:
-        pagination.append(InlineKeyboardButton(text="⬅️", callback_data=f"holdboost:guardpage:{page - 1}"))
+        pagination.append(InlineKeyboardButton(text=f"⬅️ {page}/{pages}", callback_data=f"holdboost:guardnav:{nonce}:{page - 1}"))
     if page + 1 < pages:
-        pagination.append(InlineKeyboardButton(text="➡️", callback_data=f"holdboost:guardpage:{page + 1}"))
+        pagination.append(InlineKeyboardButton(text=f"{page + 2}/{pages} ➡️", callback_data=f"holdboost:guardnav:{nonce}:{page + 1}"))
     if pagination:
         buttons.append(pagination)
     buttons.extend([
@@ -401,7 +400,26 @@ async def _show_guard_lots(message, page=0):
         [InlineKeyboardButton(text="➕ Привязать товар для автовыдачи", callback_data="holdboost:add")],
         [InlineKeyboardButton(text="⬅️ В настройки", callback_data="holdboost:settings")],
     ])
-    await message.answer("\n\n".join(text), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
+    await _wizard_render(message, state, text, InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+async def _show_guard_card(message, state, row, page):
+    nonce = secrets.token_hex(4)
+    await state.update_data(view_nonce=nonce, item_id=str(row["item_id"]), card_revision=_binding_revision(row),
+                            guard_page=page)
+    await state.set_state(HoldBoostSetup.guard_detail)
+    checked = _guard_status(row)
+    text = (f"<b>{escape(_binding_name(row))}</b>\n"
+            f"Бустов: {int(row.get('amount', 0))}\n"
+            f"Срок: {boost_months(row)} мес.\n"
+            f"Проверка HoldBoost: {'✅ Включена' if checked else '▫️ Выключена'}")
+    if checked and (note := _guard_lot_note(row["item_id"])):
+        text += "\nПоследняя проверка: " + note
+    await _wizard_render(message, state, text, InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Снять проверку" if checked else "Включить проверку",
+                              callback_data=f"holdboost:guardact:{nonce}:{'off' if checked else 'on'}")],
+        [InlineKeyboardButton(text="⬅️ Назад", callback_data=f"holdboost:guardact:{nonce}:back")],
+    ]))
 
 
 @router.callback_query(F.data.startswith("holdboost:guardpage:"))
@@ -409,43 +427,86 @@ async def guard_lots_page(callback: types.CallbackQuery, state: FSMContext):
     if not _authorized(callback.from_user.id):
         return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
     raw_page = callback.data.rsplit(":", 1)[-1]
-    if not raw_page.isascii() or not raw_page.isdecimal():
+    message = callback.message
+    if (not raw_page.isascii() or not raw_page.isdecimal() or len(raw_page) > 6
+            or not isinstance(message, types.Message) or not message.from_user or message.from_user.id != callback.bot.id):
         return await callback.answer("Эта страница недоступна.", show_alert=True)
     await state.clear()
+    await state.set_data(dict(wizard_chat=message.chat.id, wizard_message=message.message_id,
+                              wizard_user=callback.from_user.id, wizard_token=secrets.token_hex(8)))
     await callback.answer()
-    await _show_guard_lots(callback.message, int(raw_page))
+    await _show_guard_lots(message, state, int(raw_page))
 
 
-@router.callback_query(F.data.startswith("holdboost:guardset:"))
-async def guard_lot_set(callback: types.CallbackQuery, state: FSMContext):
+@router.callback_query(F.data.startswith("holdboost:guardnav:"))
+async def guard_lots_navigate(callback: types.CallbackQuery, state: FSMContext):
     if not _authorized(callback.from_user.id):
         return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
-    token, _, choice = callback.data.removeprefix("holdboost:guardset:").partition(":")
-    if len(token) != 32 or choice not in {"0", "1"}:
-        return await callback.answer("Откройте настройки заново.", show_alert=True)
-    config = _config()
-    lots = [row for row in config.get("boost_mappings", []) if row.get("item_id")]
-    matches = [(index, row) for index, row in enumerate(lots) if _guard_token(row) == token]
+    nonce, _, page = callback.data.removeprefix("holdboost:guardnav:").partition(":")
+    data = await state.get_data()
+    if (await state.get_state() != HoldBoostSetup.guard_list.state or nonce != data.get("view_nonce")
+            or not page.isascii() or not page.isdecimal() or len(page) > 6
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
+        return await callback.answer("Эта страница устарела. Откройте настройки заново.", show_alert=True)
+    await callback.answer()
+    await _show_guard_lots(callback.message, state, int(page))
+
+
+@router.callback_query(F.data.startswith("holdboost:guardopen:"))
+async def guard_lot_open(callback: types.CallbackQuery, state: FSMContext):
+    if not _authorized(callback.from_user.id):
+        return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
+    token, _, nonce = callback.data.removeprefix("holdboost:guardopen:").partition(":")
+    data = await state.get_data()
+    if (await state.get_state() != HoldBoostSetup.guard_list.state or nonce != data.get("view_nonce")
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
+        return await callback.answer("Этот выбор устарел. Откройте настройки заново.", show_alert=True)
+    matches = [row for row in _config().get("boost_mappings", [])
+               if row.get("item_id") and _mapping_enabled(row) and _guard_token(row) == token]
     if len(matches) != 1:
         return await callback.answer("Привязка больше недоступна.", show_alert=True)
-    index, row = matches[0]
-    enabled = choice == "1"
+    await callback.answer()
+    await _show_guard_card(callback.message, state, matches[0], data["guard_page"])
+
+
+@router.callback_query(F.data.startswith("holdboost:guardact:"))
+async def guard_lot_action(callback: types.CallbackQuery, state: FSMContext):
+    if not _authorized(callback.from_user.id):
+        return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
+    nonce, _, action = callback.data.removeprefix("holdboost:guardact:").partition(":")
+    data = await state.get_data()
+    if (await state.get_state() != HoldBoostSetup.guard_detail.state or nonce != data.get("view_nonce")
+            or action not in {"on", "off", "back"}
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
+        return await callback.answer("Этот выбор устарел. Откройте настройки заново.", show_alert=True)
+    if action == "back":
+        await callback.answer()
+        return await _show_guard_lots(callback.message, state, data["guard_page"])
+    config = _config()
+    row = _binding_row(config, data.get("item_id"))
+    if row is None or not _mapping_enabled(row) or _binding_revision(row) != data.get("card_revision"):
+        await callback.answer("Привязка изменилась. Откройте её заново.", show_alert=True)
+        return await _show_guard_lots(callback.message, state, data["guard_page"])
+    enabled = action == "on"
     if _guard_status(row) != enabled:
         if enabled and _bump_schedule(config)["enabled"]:
             return await callback.answer("Чтобы добавить лот в расписание, сначала выключите его.", show_alert=True)
         row["guard_bump"] = enabled
         _save(config)
-    await state.clear()
+        persisted = _binding_row(_config(), row["item_id"])
+        if persisted is None or persisted.get("guard_bump") is not enabled:
+            return await callback.answer("Не удалось сохранить состояние проверки.", show_alert=True)
     await callback.answer("Проверка включена" if enabled else "Явная проверка снята")
-    await _show_guard_lots(callback.message, index // GUARD_PAGE_SIZE)
+    await _show_guard_card(callback.message, state, row, data["guard_page"])
+
+
+@router.callback_query(F.data.startswith("holdboost:guardset:"))
+async def old_guard_lot_set(callback: types.CallbackQuery):
+    await callback.answer("Откройте настройки автоподнятия заново.", show_alert=True)
 
 
 async def _show_service(message, note=""):
-    text = ("🗄 <b>Архив и обслуживание</b>\n\n"
-            "💾 Сохранить — конфиг запишется в настройки модуля.\n"
-            "📤 Выгрузить — пришлю файлом. Внутри API-ключ.\n"
-            "📥 Загрузить — приму JSON, заменю настройки.\n"
-            "🧾 Скачать журнал — файл holdboost.log.")
+    text = "🗄 <b>Архив</b>"
     if note:
         text += "\n\n" + escape(note)
     await message.answer(text, reply_markup=_service_keyboard(), parse_mode="HTML")
@@ -506,7 +567,7 @@ async def messages_editor(callback: types.CallbackQuery, state: FSMContext):
 
 async def _show_messages(message, note=""):
     messages = Settings.get("messages")
-    text = ["💬 <b>Сообщения бота</b>\n\nВыберите сообщение для просмотра и правки:"]
+    text = ["💬 <b>Сообщения бота</b>"]
     buttons = []
     for key, title in MESSAGE_KEYS.items():
         entry = messages.get(key, {}) if isinstance(messages, dict) else {}
@@ -534,12 +595,9 @@ async def view_message(callback: types.CallbackQuery):
     enabled = bool(entry.get("enabled"))
     body = "\n".join(str(line) for line in (entry.get("text") or []))
     text = (
-        f"✉️ <b>{MESSAGE_KEYS[key]}</b> <code>{key}</code>\n"
+        f"✉️ <b>{MESSAGE_KEYS[key]}</b>\n"
         f"Статус: <b>{'вкл' if enabled else 'выкл'}</b>\n\n"
-        f"Текущий текст:\n<pre>{escape(body) or '(пусто)'}</pre>\n\n"
-        "Переменные: <code>{done}</code>, <code>{amount}</code>, <code>{months}</code>, "
-        "<code>{server}</code>, <code>{deal_id}</code>, <code>{item_name}</code>, <code>{error}</code> "
-        "— для этого сообщения актуальны не все."
+        f"<pre>{escape(body) or '(пусто)'}</pre>"
     )
     await callback.message.answer(text, reply_markup=InlineKeyboardMarkup(inline_keyboard=[
         [InlineKeyboardButton(
@@ -578,8 +636,7 @@ async def edit_message_prompt(callback: types.CallbackQuery, state: FSMContext):
     await state.set_state(HoldBoostSetup.msg_text)
     await state.update_data(msg_key=key)
     await callback.message.answer(
-        f"✏️ Пришлите новый текст сообщения <b>{MESSAGE_KEYS[key]}</b> (<code>{key}</code>).\n"
-        "Каждая строка отдельным сообщением — оправляйте текст целиком, переносы сохраню.\n"
+        f"✏️ Пришлите новый текст: <b>{MESSAGE_KEYS[key]}</b>.\n"
         "Переменные: <code>{done}</code>, <code>{amount}</code>, <code>{months}</code>, "
         "<code>{server}</code>, <code>{deal_id}</code>, <code>{item_name}</code>, <code>{error}</code>.",
         parse_mode="HTML",
@@ -617,7 +674,7 @@ async def api_key_prompt(callback: types.CallbackQuery, state: FSMContext):
     await callback.answer()
     await state.set_state(HoldBoostSetup.api_key)
     await callback.message.answer(
-        "Отправьте новый API-ключ HoldBoost. Он будет сохранён, но не появится в ответном сообщении.",
+        "Отправьте API-ключ HoldBoost. Значение скрыто.",
         reply_markup=_back_keyboard(),
     )
 
@@ -685,7 +742,7 @@ async def import_config_prompt(callback: types.CallbackQuery, state: FSMContext)
     await callback.answer()
     await state.set_state(HoldBoostSetup.import_config)
     await callback.message.answer(
-        "Отправьте JSON-файл, ранее выгруженный из HoldBoost. Текущие настройки будут заменены.",
+        "Отправьте JSON-конфиг HoldBoost. Настройки будут заменены.",
         reply_markup=_back_keyboard("⬅️ В архив", "service"),
     )
 
@@ -733,12 +790,15 @@ async def import_config_file(message: types.Message, state: FSMContext):
             seen.add(item_id)
             if "guard_bump" in entry and type(entry["guard_bump"]) is not bool:
                 raise ValueError("guard_bump должен быть true или false")
+            if "enabled" in entry and type(entry["enabled"]) is not bool:
+                raise ValueError("enabled должен быть true или false")
             mappings.append({
                 "item_id": item_id,
                 "item_name": str(entry.get("item_name", item_id)),
                 "item_url": str(entry.get("item_url", "")),
                 "amount": amount,
                 "boost_months": boost_months(entry),
+                "enabled": entry.get("enabled", True),
                 **({"guard_bump": entry["guard_bump"]} if "guard_bump" in entry else {}),
             })
 
@@ -764,13 +824,91 @@ async def import_config_file(message: types.Message, state: FSMContext):
         return await message.answer(f"Не удалось загрузить конфиг: {escape(str(exc)[:300])}")
 
 
+def _wizard_belongs(data, message, user_id, *, callback=False):
+    return (
+        isinstance(message, types.Message)
+        and data.get("wizard_chat") == message.chat.id
+        and data.get("wizard_user") == user_id
+        and type(data.get("wizard_message")) is int
+        and data["wizard_message"] > 0
+        and (not callback or data["wizard_message"] == message.message_id)
+    )
+
+
+def _wizard_keyboard(data, rows=()):
+    return InlineKeyboardMarkup(inline_keyboard=[
+        *rows,
+        [InlineKeyboardButton(text="Отмена", callback_data=f"holdboost:cancelbind:{data['wizard_token']}")],
+    ])
+
+
+async def _wizard_render(message, state, text, markup):
+    data = await state.get_data()
+    chat_id, message_id = data["wizard_chat"], data["wizard_message"]
+    try:
+        # Намеренно меняем только сообщение бота из текущей FSM, а не ввод пользователя.
+        await message.bot.edit_message_text(
+            text=text, chat_id=chat_id, message_id=message_id,
+            reply_markup=markup, parse_mode="HTML",
+        )
+    except TelegramBadRequest as exc:
+        if "message is not modified" in str(exc).casefold():
+            return
+        if not any(reason in str(exc).casefold() for reason in (
+            "message to edit not found", "message can't be edited", "message cannot be edited",
+            "message_id_invalid",
+        )):
+            raise
+        # Старые кнопки, если сообщение ещё существует, больше не должны работать.
+        try:
+            await message.bot.edit_message_reply_markup(chat_id=chat_id, message_id=message_id, reply_markup=None)
+        except TelegramBadRequest:
+            pass
+        current = await state.get_data()
+        if (current.get("wizard_token"), current.get("wizard_message")) != (data.get("wizard_token"), message_id):
+            return
+        replacement = await message.bot.send_message(chat_id, text, reply_markup=markup, parse_mode="HTML")
+        if (await state.get_data()).get("wizard_token") == data.get("wizard_token"):
+            await state.update_data(wizard_message=replacement.message_id)
+
+
 @router.callback_query(F.data == "holdboost:add")
 async def add_prompt(callback: types.CallbackQuery, state: FSMContext):
     if not _authorized(callback.from_user.id):
         return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
+    message = callback.message
+    if not isinstance(message, types.Message) or not message.from_user or message.from_user.id != callback.bot.id:
+        return await callback.answer("Откройте /holdboost заново.", show_alert=True)
     await callback.answer()
+    await state.clear()
+    await state.set_data(dict(wizard_chat=message.chat.id, wizard_message=message.message_id,
+                              wizard_user=callback.from_user.id, wizard_token=secrets.token_hex(8)))
     await state.set_state(HoldBoostSetup.item_url)
-    await callback.message.answer("Пришлите ссылку на опубликованный товар Playerok.")
+    await _wizard_render(message, state, "Пришлите ссылку на товар Playerok.",
+                         _wizard_keyboard(await state.get_data()))
+
+
+@router.callback_query(F.data.startswith("holdboost:cancelbind:"))
+async def cancel_binding(callback: types.CallbackQuery, state: FSMContext):
+    if not _authorized(callback.from_user.id):
+        return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
+    data = await state.get_data()
+    token = callback.data.rsplit(":", 1)[-1]
+    if (await state.get_state() not in {HoldBoostSetup.item_url.state, HoldBoostSetup.boost_amount.state,
+                                       HoldBoostSetup.duration.state}
+            or token != data.get("wizard_token")
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
+        return await callback.answer("Этот выбор устарел. Откройте /holdboost.", show_alert=True)
+    if data.get("editing"):
+        await callback.answer("Изменения отменены")
+        return await _show_binding_card(callback.message, state, data["item_id"], note="Изменения отменены.")
+    await state.set_state(None)
+    await callback.answer("Привязка отменена")
+    try:
+        await _wizard_render(callback.message, state, _menu_text("Привязка отменена."), _keyboard())
+    finally:
+        if (await state.get_data()).get("wizard_token") == data["wizard_token"]:
+            await state.clear()
 
 
 @router.message(HoldBoostSetup.item_url, F.text)
@@ -778,16 +916,25 @@ async def item_url_entered(message: types.Message, state: FSMContext):
     if not _authorized(message.from_user.id):
         await state.clear()
         return await message.answer("Сначала авторизуйтесь в боте.")
+    data = await state.get_data()
+    if not _wizard_belongs(data, message, message.from_user.id):
+        await state.clear()
+        return await message.answer("Откройте /holdboost заново.")
     item = await _find_item(message.text)
+    current = await state.get_data()
+    if (await state.get_state() != HoldBoostSetup.item_url.state
+            or current.get("wizard_token") != data["wizard_token"]):
+        return  # пользователь уже отменил или начал новую привязку
     if item is None:
-        return await message.answer("Не удалось найти товар по ссылке. Проверьте, что объявление опубликовано, и пришлите ссылку ещё раз.")
+        return await _wizard_render(message, state,
+            "Не удалось найти товар. Пришлите ссылку на опубликованный товар.",
+            _wizard_keyboard(current))
     await state.update_data(item_id=str(item.id), item_name=str(getattr(item, "name", None) or item.id), item_url=message.text.strip())
     await state.set_state(HoldBoostSetup.boost_amount)
-    await message.answer(
+    await _wizard_render(message, state,
         f"Товар найден: <b>{escape(str(getattr(item, 'name', None) or item.id))}</b>\n"
-        "Сколько бустов заказывать при его покупке? Введите любое положительное целое число.",
-        parse_mode="HTML",
-    )
+        "Введите количество бустов.",
+        _wizard_keyboard(current))
 
 
 @router.message(HoldBoostSetup.boost_amount, F.text)
@@ -795,23 +942,25 @@ async def boost_amount_entered(message: types.Message, state: FSMContext):
     if not _authorized(message.from_user.id):
         await state.clear()
         return await message.answer("Сначала авторизуйтесь в боте.")
+    data = await state.get_data()
+    if not _wizard_belongs(data, message, message.from_user.id):
+        await state.clear()
+        return await message.answer("Откройте /holdboost заново.")
     try:
         amount = int(message.text.strip())
         if amount < 1:
             raise ValueError
     except ValueError:
-        return await message.answer("Введите положительное целое число бустов, например 1, 5 или 100.")
+        return await _wizard_render(message, state, "Введите положительное целое число бустов, например 1, 5 или 100.",
+                                    _wizard_keyboard(data))
     token = secrets.token_hex(6)
     await state.update_data(amount=amount, duration_token=token)
     await state.set_state(HoldBoostSetup.duration)
-    await message.answer(
-        "На какой срок выдавать бусты?",
-        reply_markup=InlineKeyboardMarkup(inline_keyboard=[
-            [InlineKeyboardButton(text="1 месяц", callback_data=f"holdboost:duration:{token}:1"),
-             InlineKeyboardButton(text="3 месяца", callback_data=f"holdboost:duration:{token}:3")],
-            [InlineKeyboardButton(text="Отмена", callback_data="holdboost:menu")],
-        ]),
-    )
+    await _wizard_render(message, state, "На какой срок выдавать бусты?",
+        _wizard_keyboard(data, [[
+             InlineKeyboardButton(text="1 месяц", callback_data=f"holdboost:duration:{token}:1"),
+             InlineKeyboardButton(text="3 месяца", callback_data=f"holdboost:duration:{token}:3"),
+        ]]))
 
 
 @router.callback_query(F.data.startswith("holdboost:duration:"))
@@ -821,66 +970,210 @@ async def duration_selected(callback: types.CallbackQuery, state: FSMContext):
     data = await state.get_data()
     token, _, value = callback.data.removeprefix("holdboost:duration:").partition(":")
     if (await state.get_state() != HoldBoostSetup.duration.state
-            or token != data.get("duration_token") or value not in ("1", "3")):
+            or token != data.get("duration_token") or value not in ("1", "3")
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
         return await callback.answer("Этот выбор устарел. Откройте /holdboost.", show_alert=True)
     months = int(value)
     config = _config()
     mappings = config.setdefault("boost_mappings", [])
     row = next((row for row in mappings if str(row.get("item_id")) == data["item_id"]), None)
-    if row is None:
-        row = {"item_id": data["item_id"]}
-        mappings.append(row)
-    row.update(item_name=data["item_name"], item_url=data["item_url"],
-               amount=data["amount"], boost_months=months)
+    if data.get("editing"):
+        if row is None or _binding_revision(row) != data.get("editing_revision"):
+            await callback.answer("Привязка изменилась. Откройте её заново.", show_alert=True)
+            return await _show_bindings(callback.message, state)
+        row.update(amount=data["amount"], boost_months=months)
+    else:
+        if row is None:
+            row = {"item_id": data["item_id"], "enabled": True}
+            mappings.append(row)
+        row.update(item_name=data["item_name"], item_url=data["item_url"],
+                   amount=data["amount"], boost_months=months)
     _ensure_numbers(mappings)
     _save(config)
-    await state.clear()
+    saved_row = _binding_row(_config(), data["item_id"])
+    if saved_row is None or _binding_revision(saved_row) != _binding_revision(row):
+        return await callback.answer("Не удалось сохранить привязку. Попробуйте ещё раз.", show_alert=True)
+    if data.get("editing"):
+        await state.set_state(HoldBoostSetup.binding_detail)
+        await callback.answer("Привязка изменена")
+        return await _show_binding_card(callback.message, state, data["item_id"], note="Изменения сохранены.")
+    await state.set_state(None)  # блокируем повторное подтверждение до Telegram-запроса
     await callback.answer("Привязка сохранена")
-    await callback.message.edit_text(
-        f"✅ <b>{escape(data['item_name'])}</b> — {data['amount']} бустов на {months} мес.",
-        reply_markup=_keyboard(), parse_mode="HTML",
-    )
+    try:
+        await _wizard_render(callback.message, state,
+            f"✅ <b>{escape(data['item_name'])}</b> — {data['amount']} бустов на {months} мес.\n"
+            f"Привязка: {'включена' if _mapping_enabled(row) else 'выключена'}.", _keyboard())
+    finally:
+        if (await state.get_data()).get("wizard_token") == data.get("wizard_token"):
+            await state.clear()
+
+
+def _binding_revision(row):
+    return sha256(json.dumps(row, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+def _binding_row(config, item_id):
+    rows = [row for row in config.get("boost_mappings", []) if str(row.get("item_id")) == str(item_id)]
+    return rows[0] if len(rows) == 1 else None
+
+
+def _binding_name(row):
+    return str(row.get("item_name") or row["item_id"])
+
+
+async def _show_bindings(message, state, note=""):
+    config = _config()
+    mappings = config.get("boost_mappings", [])
+    if _ensure_numbers(mappings):
+        _save(config)
+    nonce = secrets.token_hex(4)
+    await state.update_data(view_nonce=nonce, editing=False, editing_revision=None,
+                            item_id=None, card_revision=None)
+    await state.set_state(HoldBoostSetup.binding_list)
+    buttons = []
+    for row in mappings:
+        if not row.get("item_id"):
+            continue
+        name = _binding_name(row)[:10]
+        icon = "🟢" if _mapping_enabled(row) else "⏸"
+        buttons.append([InlineKeyboardButton(
+            text=f"{icon} {row['num']}. {name}",
+            callback_data=f"holdboost:bindopen:{_guard_token(row)}:{nonce}",
+        )])
+    buttons.append([InlineKeyboardButton(text="⬅️ В HoldBoost", callback_data=f"holdboost:bindact:{nonce}:exit")])
+    text = "📋 <b>Мои привязки</b>"
+    if not mappings:
+        text += "\nСписок пуст."
+    if note:
+        text += "\n" + escape(note)
+    await _wizard_render(message, state, text, InlineKeyboardMarkup(inline_keyboard=buttons))
+
+
+async def _show_binding_card(message, state, item_id, note="", confirm=False):
+    row = _binding_row(_config(), item_id)
+    if row is None:
+        return await _show_bindings(message, state, "Привязка больше недоступна.")
+    nonce = secrets.token_hex(4)
+    await state.update_data(item_id=str(row["item_id"]), view_nonce=nonce, card_revision=_binding_revision(row),
+                            editing=False, editing_revision=None)
+    await state.set_state(HoldBoostSetup.binding_delete if confirm else HoldBoostSetup.binding_detail)
+    def button(label, action):
+        return InlineKeyboardButton(text=label, callback_data=f"holdboost:bindact:{nonce}:{action}")
+    enabled = _mapping_enabled(row)
+    text = (f"<b>{escape(_binding_name(row))}</b>\n"
+            f"Бустов: {int(row.get('amount', 0))}\n"
+            f"Срок: {boost_months(row)} мес.\n"
+            f"Статус: {'🟢 Включена' if enabled else '⏸ Выключена'}")
+    if note:
+        text += "\n" + escape(note)
+    if confirm:
+        text += "\n\nУдалить привязку?"
+        buttons = [[button("Да, удалить", "confirm")], [button("Отмена", "card")]]
+    else:
+        buttons = [[button("✏️ Изменить", "edit")], [button("🗑 Удалить", "delete")],
+                   [button("⏸ Отключить" if enabled else "▶️ Включить", "off" if enabled else "on")],
+                   [button("⬅️ Назад", "list")]]
+    await _wizard_render(message, state, text, InlineKeyboardMarkup(inline_keyboard=buttons))
 
 
 @router.callback_query(F.data == "holdboost:list")
-async def list_mappings(callback: types.CallbackQuery):
+async def list_mappings(callback: types.CallbackQuery, state: FSMContext):
     if not _authorized(callback.from_user.id):
         return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
+    message = callback.message
+    if not isinstance(message, types.Message) or not message.from_user or message.from_user.id != callback.bot.id:
+        return await callback.answer("Откройте /holdboost заново.", show_alert=True)
     await callback.answer()
-    config = _config()
-    mappings = config.get("boost_mappings", [])
-    if not mappings:
-        return await callback.message.answer("Список пуст. Нажмите «Привязать товар» в меню /holdboost.")
-    if _ensure_numbers(mappings):
-        _save(config)
-    lines = ["📋 <b>Привязки товаров</b>"]
-    buttons = []
-    for mapping in mappings:
-        number = int(mapping.get("num", 0))
-        lines.append(f"\n{number}. <b>{escape(str(mapping.get('item_name', mapping.get('item_id'))))}</b> — {int(mapping.get('amount', 0))} бустов на {boost_months(mapping)} мес.")
-        buttons.append([InlineKeyboardButton(text=f"🗑 Удалить {number}", callback_data=f"holdboost:delete:{number}")])
-    buttons.append([InlineKeyboardButton(text="⬅️ В HoldBoost", callback_data="holdboost:menu")])
-    await callback.message.answer("".join(lines), reply_markup=InlineKeyboardMarkup(inline_keyboard=buttons), parse_mode="HTML")
+    await state.clear()
+    await state.set_data(dict(wizard_chat=message.chat.id, wizard_message=message.message_id,
+                              wizard_user=callback.from_user.id, wizard_token=secrets.token_hex(8)))
+    await _show_bindings(message, state)
 
 
-@router.callback_query(F.data.startswith("holdboost:delete:"))
-async def delete_mapping(callback: types.CallbackQuery):
+@router.callback_query(F.data.startswith("holdboost:bindopen:"))
+async def open_binding(callback: types.CallbackQuery, state: FSMContext):
     if not _authorized(callback.from_user.id):
         return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
-    try:
-        number = int(callback.data.rsplit(":", 1)[-1])
-        config = _config()
-        mappings = config.get("boost_mappings", [])
-        index = next(
-            (i for i, row in enumerate(mappings) if int(row.get("num", 0) or 0) == number),
-            None,
-        )
-        if index is None:
-            return await callback.answer("Эта привязка уже удалена.", show_alert=True)
-        removed = mappings.pop(index)
-        config["boost_mappings"] = mappings
+    data = await state.get_data()
+    token, _, nonce = callback.data.removeprefix("holdboost:bindopen:").partition(":")
+    if (await state.get_state() != HoldBoostSetup.binding_list.state
+            or nonce != data.get("view_nonce")
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
+        return await callback.answer("Этот выбор устарел. Откройте список заново.", show_alert=True)
+    matches = [row for row in _config().get("boost_mappings", [])
+               if row.get("item_id") and _guard_token(row) == token]
+    if len(matches) != 1:
+        return await callback.answer("Привязка больше недоступна.", show_alert=True)
+    await callback.answer()
+    await _show_binding_card(callback.message, state, str(matches[0]["item_id"]))
+
+
+@router.callback_query(F.data.startswith("holdboost:bindact:"))
+async def binding_action(callback: types.CallbackQuery, state: FSMContext):
+    if not _authorized(callback.from_user.id):
+        return await callback.answer("Сначала авторизуйтесь в боте.", show_alert=True)
+    data = await state.get_data()
+    nonce, _, action = callback.data.removeprefix("holdboost:bindact:").partition(":")
+    current = await state.get_state()
+    permitted = {
+        HoldBoostSetup.binding_list.state: {"exit"},
+        HoldBoostSetup.binding_detail.state: {"edit", "delete", "off", "on", "list"},
+        HoldBoostSetup.binding_delete.state: {"confirm", "card"},
+    }
+    if (action not in permitted.get(current, set()) or nonce != data.get("view_nonce")
+            or not _wizard_belongs(data, callback.message, callback.from_user.id, callback=True)):
+        return await callback.answer("Этот выбор устарел. Откройте список заново.", show_alert=True)
+    message = callback.message
+    if action == "exit":
+        await state.set_state(None)
+        await callback.answer()
+        await _wizard_render(message, state, _menu_text(), _keyboard())
+        return await state.clear()
+    if action == "list":
+        await callback.answer()
+        return await _show_bindings(message, state)
+    config = _config()
+    row = _binding_row(config, data.get("item_id"))
+    if row is None or _binding_revision(row) != data.get("card_revision"):
+        await callback.answer("Привязка изменилась. Откройте её заново.", show_alert=True)
+        return await _show_bindings(message, state)
+    item_id = str(row["item_id"])
+    if action in {"off", "on"}:
+        enabled = action == "on"
+        if enabled and _guard_status(row) and _bump_schedule(config)["enabled"]:
+            return await callback.answer("Сначала выключите расписание автоподнятия HoldBoost.", show_alert=True)
+        row["enabled"] = enabled
         _save(config)
-        logger.info("Удалена привязка HoldBoost: num=%s item=%s", number, removed.get("item_id"))
-        await callback.answer(f"Удалена привязка №{number}")
-    except (ValueError, IndexError):
-        await callback.answer("Эта привязка уже удалена.", show_alert=True)
+        persisted = _binding_row(_config(), item_id)
+        if persisted is None or persisted.get("enabled") is not enabled:
+            return await callback.answer("Не удалось сохранить состояние привязки.", show_alert=True)
+        await callback.answer("Привязка включена" if enabled else "Привязка выключена")
+        return await _show_binding_card(message, state, item_id)
+    if action == "delete":
+        await callback.answer()
+        return await _show_binding_card(message, state, item_id, confirm=True)
+    if action == "card":
+        await callback.answer()
+        return await _show_binding_card(message, state, item_id)
+    if action == "confirm":
+        config["boost_mappings"].remove(row)
+        _save(config)
+        if _binding_row(_config(), item_id) is not None:
+            return await callback.answer("Не удалось удалить привязку.", show_alert=True)
+        logger.info("Удалена привязка HoldBoost: num=%s item=%s", row.get("num"), item_id)
+        await callback.answer("Привязка удалена")
+        return await _show_bindings(message, state, "Привязка удалена.")
+    if action == "edit":
+        await state.update_data(editing=True, editing_revision=_binding_revision(row),
+                                item_id=item_id, item_name=_binding_name(row))
+        await state.set_state(HoldBoostSetup.boost_amount)
+        await callback.answer()
+        return await _wizard_render(message, state,
+            f"<b>{escape(_binding_name(row))}</b>\nТекущее количество: {row.get('amount')}. Введите новое количество бустов.",
+            _wizard_keyboard(await state.get_data()))
+
+
+@router.callback_query(F.data.startswith("holdboost:delete:") | F.data.startswith("holdboost:bindset:"))
+async def old_binding_action(callback: types.CallbackQuery):
+    # Старые кнопки (до обновления интерфейса) не должны менять данные без карточки.
+    await callback.answer("Откройте «Мои привязки» заново.", show_alert=True)
